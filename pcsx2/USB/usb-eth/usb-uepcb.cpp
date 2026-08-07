@@ -123,6 +123,17 @@ namespace usb_uepcb
 #endif
 	}
 
+	// Helper to apply high-performance socket options for arcade netplay
+	static void tune_socket(socket_t s)
+	{
+		int nd = 1;
+		setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nd), sizeof(nd));
+		
+		int buf_size = 262144; // 256 KB buffer to prevent packet dropping during heavy sync/data transfer
+		setsockopt(s, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&buf_size), sizeof(buf_size));
+		setsockopt(s, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&buf_size), sizeof(buf_size));
+	}
+
 	// Role auto-detection: every PC enters the same "1P's IP" value; the PC
 	// whose own (non-loopback) local IP matches becomes the host. Detected by
 	// attempting to bind the address - bind succeeds only for local IPs.
@@ -268,7 +279,7 @@ namespace usb_uepcb
 	static void push_in_q(UePcbState* s, std::vector<u8> v)
 	{
 		std::lock_guard<std::mutex> lk(s->in_lock);
-		if (s->in_q.size() >= 4096)
+		if (s->in_q.size() >= 16384) // Expanded queue size for 4-player burst transfers
 			s->in_q.pop_front(); // drop-oldest
 		s->in_q.push_back(std::move(v));
 	}
@@ -362,8 +373,7 @@ namespace usb_uepcb
 				inet_pton(AF_INET, s->peer_ip.c_str(), &a.sin_addr);
 				if (connect(conn, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == 0)
 				{
-					int nd = 1;
-					setsockopt(conn, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nd), sizeof(nd));
+					tune_socket(conn);
 					{
 						std::lock_guard<std::mutex> lk(s->peers_lock);
 						s->peers.assign(1, conn);
@@ -432,7 +442,7 @@ namespace usb_uepcb
 						maxfd = p;
 				}
 			}
-			timeval tv{0, 500000};
+			timeval tv{0, 100000}; // reduced sleep timeout (100ms) for faster event processing
 			const int r = select(static_cast<int>(maxfd) + 1, &rf, nullptr, nullptr, &tv);
 			if (s->peer_stop)
 				break;
@@ -443,8 +453,7 @@ namespace usb_uepcb
 				socket_t conn = accept(ls, nullptr, nullptr);
 				if (conn != UEPCB_INVALID_SOCKET)
 				{
-					int nd = 1;
-					setsockopt(conn, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nd), sizeof(nd));
+					tune_socket(conn);
 					size_t cnt;
 					{
 						std::lock_guard<std::mutex> lk(s->peers_lock);
@@ -648,27 +657,10 @@ namespace usb_uepcb
 		const u8 ep = p->ep->nr;
 
 		// ---- Runtime IOP-side fixes for the game's network stack ----
-		// The stock AVE-TCP/AN986 stack was written for real hardware and has
-		// two behaviors that break under emulation (verified against both a
-		// real cabinet and emu-vs-emu sessions):
-		//
-		// 1. NETIF_FLAG_LINK_UP (0x04) never gets set on avetcp's netif
-		//    because the link-up event path relies on real PHY interrupts.
-		//    AVE-TCP checks this flag per received frame and silently drops
-		//    everything (including the peer's TCP SYN) while it's clear.
-		// 2. avetcp leaves the netif broadcast address as 255.255.255.255.
-		//    Its destination-IP classifier tests (first_octet & 1), which
-		//    misclassifies every unicast destination as broadcast and drops
-		//    inbound SYNs before the TCP state machine. Rewriting it to the
-		//    subnet broadcast (net | ~mask) fixes classification. (Play!'s
-		//    Iop_NetDev applied the same fix for the same IRX.)
-		//
-		// The netif structure is located by pattern (MTU 1500 bytes followed
-		// by the game's static IP 192.168.0.1); both fixes are idempotent.
 		{
 			static int s_nf = 0;
 			static u8 s_lastflags = 0xfe;
-			if ((s_nf++ % 64) == 0)
+			if ((s_nf++ % 16) == 0) // Increased check frequency for faster sync
 			{
 				u8* m = iopMem->Main;
 				for (u32 k = 2; k + 6 < 0x800000; k++)
@@ -708,18 +700,11 @@ namespace usb_uepcb
 			}
 		}
 
-		// AN986.IRX link-check patch: the driver's link establishment routine
-		// SKIPS the "wait for link and mark device up" path when the BMSR
-		// link bit is already set at first read (it expects to observe a
-		// down->up transition on real hardware). Since our PHY reports
-		// link-up from the start, nop the branch so the driver still runs
-		// the establishment path and marks the device link-up. The patch
-		// site is identified by its unique instruction sequence:
-		//   andi v0,v0,4 / bnez v0,+skip / addiu v0,zero,0xa
+		// AN986.IRX link-check patch
 		{
 			static bool s_patched = false;
 			static int s_pc = 0;
-			if (!s_patched && (s_pc++ % 64) == 0)
+			if (!s_patched && (s_pc++ % 16) == 0)
 			{
 				u8* m = iopMem->Main;
 				static const u8 pat[12] = {0x04, 0x00, 0x42, 0x30, 0x15, 0x00, 0x40, 0x14, 0x0a, 0x00, 0x02, 0x24};
@@ -736,16 +721,11 @@ namespace usb_uepcb
 			}
 		}
 
-		// AVE-TCP RX dispatch gate patch: the RX dispatcher drops every frame
-		// unless the netif's state field equals 1, and the AN986 glue never
-		// reliably sets it under emulation. Nop the branch so frames always
-		// proceed to the ethertype dispatch (IP -> ip_input -> tcp_input).
-		// Identified by instruction sequence; the branch offset is relative,
-		// so the match is load-address independent.
+		// AVE-TCP RX dispatch gate patch
 		{
 			static bool s_dpatched = false;
 			static int s_dpc = 0;
-			if (!s_dpatched && (s_dpc++ % 64) == 0)
+			if (!s_dpatched && (s_dpc++ % 16) == 0)
 			{
 				u8* m = iopMem->Main;
 				static const u8 dpat[16] = {0x04, 0x1a, 0x63, 0x94, 0x01, 0x00, 0x02, 0x24,
@@ -767,10 +747,6 @@ namespace usb_uepcb
 		{
 			case USB_TOKEN_OUT:
 			{
-				// BULK OUT (EP2): a frame the game is transmitting. The AN986
-				// driver splits frames larger than 64 bytes across multiple
-				// USB packets; the 2-byte LE length prefix tells us the full
-				// frame size, so accumulate until complete, then forward.
 				u8 pkt[2048];
 				int np = std::min<int>(p->buffer_size, (int)sizeof(pkt));
 				usb_packet_copy(p, pkt, np);
@@ -802,8 +778,6 @@ namespace usb_uepcb
 			}
 			case USB_TOKEN_IN:
 			{
-				// BULK IN (EP1) / INT IN (EP3): deliver one queued inbound
-				// frame if available.
 				std::vector<u8> frame;
 				if (pop_in_q(s, frame) && !frame.empty())
 				{
@@ -841,7 +815,6 @@ namespace usb_uepcb
 			}
 		}
 		{
-			// Close active peer connections to unblock recv loops.
 			std::lock_guard<std::mutex> lk(s->peers_lock);
 			for (socket_t p : s->peers)
 				if (p != UEPCB_INVALID_SOCKET)
@@ -858,9 +831,6 @@ namespace usb_uepcb
 	{
 		UePcbState* s = new UePcbState();
 		{
-			// Role: blank PeerIP (or our own IP, see ip_is_own) = 1P/host;
-			// anything else = 2P-4P/join. Hub topology covers both 2-player
-			// and 4-player games.
 			const std::string peer = USB::GetConfigString(si, port, TypeName(), "PeerIP", "");
 			const bool has_peer = !peer.empty() && peer != "0.0.0.0";
 			s->is_host = !has_peer || ip_is_own(peer);
@@ -875,10 +845,6 @@ namespace usb_uepcb
 			else
 				s->peer_ip = peer;
 
-			// MAC: optional fixed override via MacHex, otherwise auto-generate
-			// a unique one (Namco OUI 00:90:2e + 3 random bytes). Distinct
-			// MACs per instance are required - the hub floods every frame to
-			// everyone, and a duplicate MAC would alias two players.
 			const std::string mh = USB::GetConfigString(si, port, TypeName(), "MacHex", "");
 			if (mh.size() >= 12)
 			{
@@ -947,7 +913,6 @@ namespace usb_uepcb
 
 	std::span<const SettingInfo> UePcbDevice::Settings(u32 subtype) const
 	{
-		// Stored under [USB1] UePcb_*.
 		static const SettingInfo settings[] = {
 			{.type = SettingInfo::Type::String,
 				.name = "PeerIP",
